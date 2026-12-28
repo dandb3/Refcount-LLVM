@@ -30,21 +30,22 @@ def load_valid_fields(log_b_file: str) -> Set[str]:
 def collect_filtered_entries(
     log_a_file: str,
     valid_fields: Set[str],
-) -> List[Tuple[str, str, List[str]]]:
+) -> List[Tuple[str, str, str, List[str]]]:
     """
     First pass: iterate over log_a_file and, for each Target
     (filepath:func_sig) block that has at least one valid field,
-    store a (filepath, func_sig, [valid_fields...]) tuple in the entries list.
+    store a (filepath, func_sig, flag, [valid_fields...]) tuple in the entries list.
 
     Indices are not assigned here (the global index is assigned in bulk after
     this list is built).
     """
-    entries: List[Tuple[str, str, List[str]]] = []
+    entries: List[Tuple[str, str, str, List[str]]] = []
 
     try:
         with open(log_a_file, 'r', encoding='utf-8') as f_in:
             current_filepath = None
             current_func_sig = None
+            current_flag = "KEEP"
             current_valid_values: List[str] = []
 
             for line in f_in:
@@ -59,6 +60,7 @@ def collect_filtered_entries(
                         entries.append(
                             (current_filepath,
                              current_func_sig if current_func_sig else "unknown",
+                             current_flag,
                              current_valid_values)
                         )
 
@@ -75,6 +77,17 @@ def collect_filtered_entries(
                         print(f"Error: No colon in line! -> {stripped_line}",
                               file=sys.stderr)
 
+                    # The producer (RefcountIdentifyFini) appends "----<FLAG>" to
+                    # the target line: USED = the enclosing function carries the
+                    # used attribute (force-emitted) and may legitimately be absent
+                    # in a consumer TU; KEEP = it must be present. Peel it off the
+                    # func_sig and carry it as a separate field so it lands as the
+                    # last "----" column of the per-TU map (not mixed into the key).
+                    if '----' in current_func_sig:
+                        current_func_sig, current_flag = current_func_sig.split('----', 1)
+                    else:
+                        current_flag = "KEEP"   # old-format input -> fail-safe (strict)
+
                 # Field line
                 elif is_indented and stripped_line:
                     if stripped_line in valid_fields:
@@ -89,6 +102,7 @@ def collect_filtered_entries(
                 entries.append(
                     (current_filepath,
                      current_func_sig if current_func_sig else "unknown",
+                     current_flag,
                      current_valid_values)
                 )
 
@@ -106,13 +120,16 @@ def write_entry_with_index(
     output_dir: str,
     filepath_part: str,
     func_sig_part: str,
+    flag_part: str,
     valid_values: List[str],
     index: int,
 ) -> None:
     """
     Called during the second pass.
     Filename: filepath with '/' replaced by '+'.
-    Content format: FuncSig----Val1,Val2,...----Index
+    Content format: FuncSig----Val1,Val2,...----Index----Flag
+    (Flag is USED or KEEP; the consumer uses it to decide whether a missing
+    enclosing function is a benign force-emit skip or a hard keying desync.)
     """
     if not valid_values:
         return
@@ -121,7 +138,7 @@ def write_entry_with_index(
     full_output_path = os.path.join(output_dir, safe_filename)
 
     values_str = ",".join(valid_values)
-    line = f"{func_sig_part}----{values_str}----{index}\n"
+    line = f"{func_sig_part}----{values_str}----{index}----{flag_part}\n"
 
     try:
         with open(full_output_path, 'a', encoding='utf-8') as f:
@@ -156,11 +173,12 @@ def process_and_split_files_with_global_index(
     print(f"   -> filtered entry count: {total}", file=sys.stderr)
 
     # Second pass: assign global index + save to files
-    for idx, (filepath, func_sig, valid_vals) in enumerate(entries):
+    for idx, (filepath, func_sig, flag, valid_vals) in enumerate(entries):
         write_entry_with_index(
             output_dir=output_dir,
             filepath_part=filepath,
             func_sig_part=func_sig,
+            flag_part=flag,
             valid_values=valid_vals,
             index=idx,  # global scope index
         )
